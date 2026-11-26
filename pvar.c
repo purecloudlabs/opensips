@@ -1174,6 +1174,33 @@ static int pv_get_msg_buf(struct sip_msg *msg, pv_param_t *param,
 	return pv_get_strval(msg, param, res, &s);
 }
 
+/* $msg.hdr : all SIP headers, without the first line and without the body */
+static int pv_get_msg_hdr_all(struct sip_msg *msg, pv_param_t *param,
+		pv_value_t *res)
+{
+	str s;
+
+	if (msg == NULL || res == NULL)
+		return -1;
+
+	/* make sure the end-of-headers marker has been located */
+	if (parse_headers(msg, HDR_EOH_F, 0) < 0) {
+		LM_ERR("failed to parse headers\n");
+		return pv_get_null(msg, param, res);
+	}
+
+	if (msg->eoh == NULL)
+		return pv_get_null(msg, param, res);
+
+	s.s   = msg->buf + msg->first_line.len;
+	s.len = (int)(msg->eoh - s.s);
+
+	if (s.len <= 0)
+		return pv_get_null(msg, param, res);
+
+	return pv_get_strval(msg, param, res, &s);
+}
+
 static int pv_get_msg_len(struct sip_msg *msg, pv_param_t *param,
 		pv_value_t *res)
 {
@@ -4583,25 +4610,10 @@ const pv_export_t _pv_names_table[] = {
 		0, pv_parse_index, 0, 0},
 	{str_const_init("msg.branch.path"), /* */
 		PVT_BRANCH, pv_get_msg_branch_path, pv_set_msg_branch_path,
-		0, pv_parse_index, 0, 0},
-	{str_const_init("msg.branch.q"), /* */
-		PVT_BRANCH, pv_get_msg_branch_q, pv_set_msg_branch_q,
-		0, pv_parse_index, 0, 0},
-	{str_const_init("msg.branch.flags"), /* */
-		PVT_BRANCH, pv_get_msg_branch_flags, pv_set_msg_branch_flags,
-		0, pv_parse_index, 0, 0},
-	{str_const_init("msg.branch.socket"), /* */
-		PVT_BRANCH, pv_get_msg_branch_sock, pv_set_msg_branch_sock,
-		0, pv_parse_index, 0, 0},
-	{str_const_init("msg.branch.flag"), /* */
-		PVT_BRANCH_FLAG, msg_branch_flag_get, msg_branch_flag_set,
-		msg_branch_flag_parse_name, pv_parse_index, 0, 0},
-	{str_const_init("msg.branch.attr"), /* */
-		PVT_BRANCH, pv_get_msg_branch_attr, pv_set_msg_branch_attr,
-		pv_parse_avp_name, pv_parse_index, 0, 0},
-	{str_const_init("msg.branch.last_idx"), /* */
-		PVT_BRANCH, pv_get_msg_branch_lastidx, NULL,
-		NULL, NULL, 0, 0},
+		0, 0, 0, 0},
+	{str_const_init("msg.hdr"), /* */
+		PVT_MSG_BUF, pv_get_msg_hdr_all, 0,
+		0, 0, 0, 0},
 	{str_const_init("mi"), /* */
 		PVT_MSGID, pv_get_msgid, 0,
 		0, 0, 0, 0},
