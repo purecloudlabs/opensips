@@ -41,6 +41,8 @@
 				shm_free_bulk((_msg)->set_global_address_via.s);\
 			if ((_msg)->set_global_port.s) \
 				shm_free_bulk((_msg)->set_global_port.s);\
+			if ((_msg)->set_global_port_contact.s) \
+				shm_free_bulk((_msg)->set_global_port_contact.s);\
 			if ((_msg)->add_rm) \
 				shm_free_bulk((_msg)->add_rm);\
 			if ((_msg)->body_lumps) \
@@ -74,6 +76,8 @@
 				shm_free((_msg)->set_global_address_via.s);\
 			if ((_msg)->set_global_port.s) \
 				shm_free((_msg)->set_global_port.s);\
+			if ((_msg)->set_global_port_contact.s) \
+				shm_free((_msg)->set_global_port_contact.s);\
 			if ((_msg)->add_rm) \
 				shm_free((_msg)->add_rm);\
 			if ((_msg)->body_lumps) \
