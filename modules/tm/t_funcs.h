@@ -168,6 +168,8 @@ static inline void force_retr(struct retr_buf *rb)
 			free_f((br).adv_address_via.s); \
 		if ((br).adv_port.s) \
 			free_f((br).adv_port.s); \
+		if ((br).adv_port_contact.s) \
+			free_f((br).adv_port_contact.s); \
 		if ((br).duri.s) \
 			free_f((br).duri.s); \
 		if ((br).user_avps) \
