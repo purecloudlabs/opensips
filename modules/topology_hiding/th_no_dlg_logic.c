@@ -137,6 +137,7 @@ static inline int _th_no_dlg_onrequest(struct sip_msg *, uint16_t, str *);
 static void th_no_dlg_onreply(struct cell *, int, struct tmcb_params *);
 static int th_no_dlg_seq_handling(struct sip_msg *, str *, decode_info_fn);
 static inline int th_no_dlg_one_way_hiding(const struct socket_info *);
+static int th_no_dlg_preloaded_self_routes(struct sip_msg *);
 static struct lump* th_no_dlg_add_auto_record_route(struct sip_msg *, uint16_t, struct lump *);
 static route_count_t th_no_dlg_match_record_route_or_route_uris(struct sip_msg *, struct sip_msg *, hdr_types_t, int);
 
@@ -306,6 +307,49 @@ static int th_no_dlg_auto_route_seq_handling(struct sip_msg *msg, rr_t auto_rout
 	return TOPOH_MATCH_SUCCESS;
 }
 
+static inline int th_no_dlg_is_thinfo_param(str *name) {
+	return (name->len == th_contact_encode_param.len &&
+			memcmp(th_contact_encode_param.s, name->s, name->len) == 0) ||
+		(name->len == th_contact_encode_param_legacy.len &&
+			memcmp(th_contact_encode_param_legacy.s, name->s, name->len) == 0);
+}
+
+/* 1 if every Route URI is us and none is an auto Route (carries thinfo) */
+static int th_no_dlg_preloaded_self_routes(struct sip_msg *msg) {
+	struct hdr_field *hdr;
+	struct sip_uri uri;
+	rr_t *rt;
+	int i;
+
+	for (hdr = msg->route; hdr; hdr = hdr->sibling) {
+		if (!hdr->parsed && parse_rr(hdr) != 0) {
+			LM_ERR("failed to parse Route header\n");
+			return 0;
+		}
+
+		for (rt = (rr_t *) hdr->parsed; rt; rt = rt->next) {
+			if (parse_uri(rt->nameaddr.uri.s, rt->nameaddr.uri.len, &uri) < 0) {
+				LM_ERR("Bad Route URI\n");
+				return 0;
+			}
+
+			if (!check_self(&uri.host, uri.port_no ? uri.port_no : SIP_PORT, 0)) {
+				LM_DBG("Route URI <%.*s> is not us\n", rt->nameaddr.uri.len, rt->nameaddr.uri.s);
+				return 0;
+			}
+
+			for (i = 0; i < uri.u_params_no; i++) {
+				if (th_no_dlg_is_thinfo_param(&uri.u_name[i])) {
+					LM_DBG("Route URI <%.*s> is an auto Route\n", rt->nameaddr.uri.len, rt->nameaddr.uri.s);
+					return 0;
+				}
+			}
+		}
+	}
+
+	return 1;
+}
+
 int topo_hiding_match_no_dlg(struct sip_msg *msg) {
 	struct sip_uri *request_uri;
 	struct sip_uri route_uri = { 0 };
@@ -324,7 +368,8 @@ int topo_hiding_match_no_dlg(struct sip_msg *msg) {
 
 	request_uri = &msg->parsed_uri;
 
-	if (msg->route == NULL && check_self(&request_uri->host, request_uri->port_no ? request_uri->port_no : SIP_PORT, 0)) {
+	if (check_self(&request_uri->host, request_uri->port_no ? request_uri->port_no : SIP_PORT, 0) &&
+		(msg->route == NULL || th_no_dlg_preloaded_self_routes(msg))) {
 		/* topology_hiding_match with thinfo and request domain is us
 		 * needs to have a thinfo to continue otherwise we cannot match */
 		for (i = 0; i < request_uri->u_params_no; i++) {
