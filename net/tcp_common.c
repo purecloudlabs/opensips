@@ -24,6 +24,81 @@
 #include "tcp_common.h"
 #include "tcp_conn_profile.h"
 #include "../tsend.h"
+#include "../ipc.h"
+
+static struct tcp_fail_cb tcp_fail_cb;
+
+struct tcp_fail_job {
+	tcp_fail_f *f;
+	void *param;
+	tcp_fail_free_f *free;
+};
+
+static void tcp_fail_rpc(int sender, void *param)
+{
+	struct tcp_fail_job *job = param;
+
+	job->f(job->param);
+	if (job->free)
+		job->free(job->param);
+	shm_free(job);
+}
+
+int tcp_register_fail_cb(tcp_fail_f *f, void *param, tcp_fail_free_f *free)
+{
+	if (!f)
+		return -1;
+
+	tcp_fail_cb.f = f;
+	tcp_fail_cb.param = param;
+	tcp_fail_cb.free = free;
+	return 0;
+}
+
+void tcp_clear_fail_cb(void)
+{
+	memset(&tcp_fail_cb, 0, sizeof tcp_fail_cb);
+}
+
+static void tcp_free_fail_cb(struct tcp_async_chunk *chunk)
+{
+	if (!chunk->fail_cb.f)
+		return;
+	memset(&chunk->fail_cb, 0, sizeof chunk->fail_cb);
+}
+
+void tcp_async_fail_chunks(struct tcp_connection *con)
+{
+	struct tcp_fail_job *job;
+	struct tcp_fail_cb *cb;
+	int i;
+
+	if (!con->async)
+		return;
+
+	for (i = 0; i < con->async->pending; i++) {
+		cb = &con->async->chunks[i]->fail_cb;
+		if (cb->f) {
+			job = shm_malloc(sizeof *job);
+			if (!job) {
+				LM_ERR("no more SHM for chunk failure notification\n");
+				if (cb->free)
+					cb->free(cb->param);
+			} else {
+				job->f = cb->f;
+				job->param = cb->param;
+				job->free = cb->free;
+				if (ipc_dispatch_rpc(tcp_fail_rpc, job) < 0) {
+					LM_ERR("failed to dispatch chunk failure notification\n");
+					if (job->free)
+						job->free(job->param);
+					shm_free(job);
+				}
+			}
+		}
+		tcp_free_fail_cb(con->async->chunks[i]);
+	}
+}
 
 /*! \brief blocking connect on a non-blocking fd; it will timeout after
  * tcp_connect_timeout
@@ -522,6 +597,14 @@ int tcp_async_add_chunk(struct tcp_connection *con, char *buf,
 		return -1;
 	}
 
+	/* the failure callback is registered around a SIP send (tm); do not
+	 * attach it to non-SIP chunks queued from inside that send (e.g. HEP
+	 * traces of the TCP connect or TLS handshake), their failures are not
+	 * the SIP send's */
+	if (is_sip_proto(con->type))
+		c->fail_cb = tcp_fail_cb;
+	else
+		memset(&c->fail_cb, 0, sizeof c->fail_cb);
 	c->len = len;
 	c->ticks = get_ticks();
 	c->buf = (char *)(c+1);
@@ -531,10 +614,11 @@ int tcp_async_add_chunk(struct tcp_connection *con, char *buf,
 		lock_get(&con->write_lock);
 
 	if (con->async->allocated == con->async->pending) {
-		LM_ERR("We have reached the limit of max async postponed chunks %d\n",
-				con->async->pending);
+		LM_ERR("We have reached the limit of max async postponed chunks %d "
+			"on conn %p / %u\n", con->async->pending, con, con->id);
 		if (lock)
 			lock_release(&con->write_lock);
+		tcp_free_fail_cb(c);
 		shm_free(c);
 		return -2;
 	}
@@ -557,6 +641,171 @@ struct tcp_async_chunk *tcp_async_get_chunk(struct tcp_connection *con)
 	return con->async->chunks[0];
 }
 
+
+static unsigned long long tcp_handshake_now_us(void)
+{
+	struct timeval now;
+
+	if (gettimeofday(&now, NULL))
+		return 0;
+	return (unsigned long long)now.tv_sec * 1000000 + now.tv_usec;
+}
+
+
+void tcp_arm_handshake_deadline(struct tcp_connection *c, int handshake_tout)
+{
+	unsigned long long now_us;
+
+	if (c->hs_deadline)
+		return;
+
+	if (handshake_tout <= 0)
+		return;
+
+	now_us = tcp_handshake_now_us();
+	if (!now_us) {
+		/* fail closed: treat as immediately expired rather than leaving
+		 * the handshake unbounded if gettimeofday() fails */
+		LM_ERR("failed to read the current time, "
+			"treating TLS handshake deadline as expired\n");
+		c->hs_deadline = 1;
+		return;
+	}
+
+	c->hs_deadline = now_us + (unsigned long long)handshake_tout * 1000;
+}
+
+
+int tcp_handshake_deadline_expired(struct tcp_connection *c)
+{
+	unsigned long long now_us;
+
+	if (!c->hs_deadline)
+		return 0;
+
+	now_us = tcp_handshake_now_us();
+	if (!now_us) {
+		LM_ERR("failed to read the current time, "
+			"treating TLS handshake deadline as expired\n");
+		return 1;
+	}
+
+	return now_us >= c->hs_deadline;
+}
+
+
+static void tcp_handshake_wait_set_fail(int *fail_kind, int *fail_err,
+		int kind, int err)
+{
+	if (fail_kind)
+		*fail_kind = kind;
+	if (fail_err)
+		*fail_err = err;
+}
+
+
+/* Wait for one async TLS handshake step: poll/select until @attempt_deadline_us
+ * or the connection's overall hs_deadline, whichever comes first. @want_read
+ * mirrors SSL_get_error() (POLLIN for WANT_READ, POLLOUT for WANT_WRITE) --
+ * do not wait on both or a post-TCP-connect socket spins forever. Returns
+ * 1 when the fd is ready, 0 when only the per-attempt window expired (caller
+ * should return to the reactor), -1 on hard failure/deadline. */
+int tcp_handshake_async_wait(int fd, struct tcp_connection *con,
+	unsigned long long attempt_deadline_us, int want_read,
+	int *fail_kind, int *fail_err)
+{
+	long long attempt_left, poll_to;
+	unsigned long long now_us;
+	unsigned int err_len;
+	int poll_err = 0, n, err;
+#if defined(HAVE_SELECT) && defined(BLOCKING_USE_SELECT)
+	fd_set rset, wset;
+	struct timeval timeout_val;
+#else
+	struct pollfd pf;
+#endif
+
+again:
+	now_us = tcp_handshake_now_us();
+	if (!now_us) {
+		tcp_handshake_wait_set_fail(fail_kind, fail_err,
+			TCP_HS_WAIT_FAIL_TIME, errno);
+		return -1;
+	}
+
+	if (tcp_handshake_deadline_expired(con)) {
+		tcp_handshake_wait_set_fail(fail_kind, fail_err,
+			TCP_HS_WAIT_FAIL_DEADLINE, 0);
+		return -1;
+	}
+
+	attempt_left = (long long)attempt_deadline_us - (long long)now_us;
+	if (attempt_left <= 0)
+		return 0;
+
+	if (con->hs_deadline) {
+		long long overall_left = (long long)con->hs_deadline - (long long)now_us;
+
+		if (overall_left <= 0) {
+			tcp_handshake_wait_set_fail(fail_kind, fail_err,
+				TCP_HS_WAIT_FAIL_DEADLINE, 0);
+			return -1;
+		}
+		/* never poll/select longer than the overall handshake budget */
+		poll_to = (attempt_left < overall_left) ? attempt_left : overall_left;
+	} else {
+		poll_to = attempt_left;
+	}
+
+#if defined(HAVE_SELECT) && defined(BLOCKING_USE_SELECT)
+	FD_ZERO(&rset);
+	FD_ZERO(&wset);
+	if (want_read)
+		FD_SET(fd, &rset);
+	else
+		FD_SET(fd, &wset);
+	timeout_val.tv_sec = poll_to / 1000000;
+	timeout_val.tv_usec = poll_to % 1000000;
+	n = select(fd + 1, &rset, &wset, NULL, &timeout_val);
+#else
+	pf.fd = fd;
+	pf.events = want_read ? POLLIN : POLLOUT;
+	/* poll() takes ms; round up so a sub-ms budget is not truncated to 0 */
+	n = poll(&pf, 1, (int)((poll_to + 999) / 1000));
+#endif
+	if (n < 0) {
+		if (errno == EINTR)
+			goto again;
+		tcp_handshake_wait_set_fail(fail_kind, fail_err,
+			TCP_HS_WAIT_FAIL_POLL, errno);
+		return -1;
+	}
+	if (n == 0)
+		goto again;
+
+#if !(defined(HAVE_SELECT) && defined(BLOCKING_USE_SELECT))
+	if (pf.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+		LM_ERR("poll error: flags %x\n", pf.revents);
+		poll_err = 1;
+	}
+#endif
+
+	err_len = sizeof(err);
+	if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &err_len) != 0) {
+		tcp_handshake_wait_set_fail(fail_kind, fail_err,
+			TCP_HS_WAIT_FAIL_GETSOCKOPT, errno);
+		return -1;
+	}
+	if ((err == 0) && (poll_err == 0))
+		return 1;
+	if (err != EINPROGRESS && err != EALREADY) {
+		tcp_handshake_wait_set_fail(fail_kind, fail_err,
+			TCP_HS_WAIT_FAIL_SO_ERROR, err);
+		return -1;
+	}
+	return 1;
+}
+
 void tcp_async_update_write(struct tcp_connection *con, int len)
 {
 	int i = 0, c;
@@ -576,8 +825,13 @@ void tcp_async_update_write(struct tcp_connection *con, int len)
 		}
 	}
 	con->async->pending -= i;
-	for (c = 0; c < i; c++)
+	for (c = 0; c < i; c++) {
+		if (con->async->chunks[c]->fail_cb.free)
+			con->async->chunks[c]->fail_cb.free(
+				con->async->chunks[c]->fail_cb.param);
+		tcp_free_fail_cb(con->async->chunks[c]);
 		shm_free(con->async->chunks[c]);
+	}
 	if (con->async->pending) {
 		LM_DBG("We still have %d chunks pending on %p\n",
 				con->async->pending, con);
