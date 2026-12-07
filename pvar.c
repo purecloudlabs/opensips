@@ -1189,10 +1189,13 @@ static int pv_get_msg_hdr_all(struct sip_msg *msg, pv_param_t *param,
 		return pv_get_null(msg, param, res);
 	}
 
-	if (msg->eoh == NULL)
+	if (msg->headers == NULL || msg->eoh == NULL)
 		return pv_get_null(msg, param, res);
 
-	s.s   = msg->buf + msg->first_line.len;
+	/* not msg->buf + first_line.len: the parser skips CRLFs in front of
+	 * the first line without counting them in first_line.len, and UDP
+	 * keeps them in msg->buf */
+	s.s   = msg->headers->name.s;
 	s.len = (int)(msg->eoh - s.s);
 
 	if (s.len <= 0)
