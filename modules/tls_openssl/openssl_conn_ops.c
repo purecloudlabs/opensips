@@ -37,6 +37,7 @@
 #include "../tls_mgm/tls_helper.h"
 
 #include "openssl_trace.h"
+#include "poc_tls_lock_hook.h" /* GCVCALLP-3734 POC ONLY */
 
 void tls_print_errstack(void);
 void tls_dump_cert_info(char* s, X509* cert);
@@ -515,6 +516,7 @@ static int openssl_tls_accept(struct tcp_connection *c, short *poll_events)
 	#ifndef NO_SSL_GLOBAL_LOCK
 	lock_get(tls_global_lock);
 	#endif
+	poc_tls_lock_hook("openssl_tls_accept"); /* GCVCALLP-3734 POC ONLY */
 	ERR_clear_error();
 	ret = SSL_accept(ssl);
 #if OPENSSL_VERSION_NUMBER < 0x10100000L
@@ -836,6 +838,7 @@ int openssl_tls_write(struct tcp_connection *c, int fd, const void *buf,
 	#ifndef NO_SSL_GLOBAL_LOCK
 	lock_get(tls_global_lock);
 	#endif
+	poc_tls_lock_hook("openssl_tls_write"); /* GCVCALLP-3734 POC ONLY */
 
 	ERR_clear_error();
 
@@ -1044,6 +1047,7 @@ static int openssl_read(struct tcp_connection *c, void *buf, size_t len)
 	#ifndef NO_SSL_GLOBAL_LOCK
 	lock_get(tls_global_lock);
 	#endif
+	poc_tls_lock_hook("openssl_read"); /* GCVCALLP-3734 POC ONLY */
 
 	ERR_clear_error();
 
