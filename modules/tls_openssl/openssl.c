@@ -24,6 +24,9 @@
 #define _GNU_SOURCE /* we need this for gettid() */
 #endif
 
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 #include <openssl/ui.h>
 #include <openssl/ssl.h>
 #include <openssl/opensslv.h>
@@ -162,6 +165,58 @@ static void openssl_on_exit(int status, void *param)
 }
 #endif
 
+#if (OPENSSL_VERSION_NUMBER >= 0x10100000L)
+/*
+ * OpenSSL keeps the error queue (and its other per-thread state) behind a
+ * thread-local pointer, and allocates it in shm, because of
+ * CRYPTO_set_mem_functions(). A forked child inherits that pointer, so every
+ * process would share one error queue: ERR_get_error() in one process and
+ * ERR_clear_error() in another free the same error data (GCVCALLP-3734).
+ *
+ * Drop the main process' per-thread state right before each fork. At that
+ * point no child holds it, so freeing it is safe; the child starts without
+ * one and allocates its own on first use. Never do this in the child: it
+ * would free the state the parent and the other children still use.
+ */
+
+/* GCVCALLP-3734 POC ONLY: set POC_KEEP_SHARED_ERR_STATE=1 to skip the reset
+ * (old behaviour), and POC_LOG_ERR_STATE=1 to log the error state address of
+ * the parent before each fork and of each child after it. */
+static int poc_keep_shared_err_state;
+static int poc_log_err_state;
+
+static int openssl_pre_fork(void)
+{
+	if (poc_log_err_state)
+		LM_NOTICE("GCVCALLP-3734 POC: pre-fork main pid %d ERR_STATE=%p\n",
+			getpid(), (void *)ERR_get_state());
+
+	if (!poc_keep_shared_err_state)
+		OPENSSL_thread_stop();
+	return 0;
+}
+
+static int openssl_post_fork_child(const struct internal_fork_params *ifpp)
+{
+	if (poc_log_err_state)
+		LM_NOTICE("GCVCALLP-3734 POC: child %d (%s) pid %d ERR_STATE=%p\n",
+			process_no, ifpp->proc_desc, getpid(), (void *)ERR_get_state());
+	return 0;
+}
+
+static struct internal_fork_handler openssl_fork_handler = {
+	.desc = "tls_openssl: per-process OpenSSL thread state",
+	.pre_fork.in_parent = openssl_pre_fork,
+	.post_fork.in_child = openssl_post_fork_child,
+};
+
+static int poc_env_set(const char *name)
+{
+	const char *v = getenv(name);
+	return v && *v && strcmp(v, "0") != 0;
+}
+#endif
+
 #if (OPENSSL_VERSION_NUMBER < 0x10100000L)
 static int check_for_krb(void)
 {
@@ -295,6 +350,14 @@ static int mod_init(void)
 
 #ifdef __OPENSSL_ON_EXIT
 	on_exit(openssl_on_exit, NULL);
+#endif
+
+#if (OPENSSL_VERSION_NUMBER >= 0x10100000L)
+	poc_keep_shared_err_state = poc_env_set("POC_KEEP_SHARED_ERR_STATE");
+	poc_log_err_state = poc_env_set("POC_LOG_ERR_STATE");
+	if (poc_keep_shared_err_state)
+		LM_WARN("GCVCALLP-3734 POC: per-process OpenSSL state reset disabled\n");
+	register_fork_handler(&openssl_fork_handler);
 #endif
 
 	return 0;

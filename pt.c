@@ -285,6 +285,21 @@ static int internal_fork_child_setup(const struct internal_fork_params *ifpp)
  * Returns, on success, the ID (non zero) in the process table of the
  * newly forked procees.
  * */
+static int run_pre_fork_handlers(void)
+{
+	const struct internal_fork_handler *cfhp;
+
+	for (cfhp = _fork_handlers; cfhp != NULL; cfhp = cfhp->_next) {
+		if (cfhp->pre_fork.in_parent == NULL)
+			continue;
+		if (cfhp->pre_fork.in_parent() != 0) {
+			LM_CRIT("failed to run pre-fork %s\n", cfhp->desc);
+			return -1;
+		}
+	}
+	return 0;
+}
+
 int internal_fork(const struct internal_fork_params *ifpp)
 {
 	int new_idx;
@@ -335,6 +350,11 @@ int internal_fork(const struct internal_fork_params *ifpp)
 	pt[new_idx].pid = 0;
 
 	atomic_init(&pt[new_idx].startup_result, CHLD_STARTING);
+
+	if (run_pre_fork_handlers() < 0) {
+		reset_process_slot( new_idx );
+		return -1;
+	}
 
 	if ( (pid=fork())<0 ){
 		LM_CRIT("cannot fork \"%s\" process (%d: %s)\n",ifpp->proc_desc,
