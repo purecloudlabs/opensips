@@ -689,6 +689,7 @@ int openssl_tls_async_connect(struct tcp_connection *con, int fd,
 		lock_get(tls_global_lock);
 		#endif
 
+		ERR_clear_error();
 		n = SSL_connect(ssl);
 		if (n > 0) {
 			#ifndef NO_SSL_GLOBAL_LOCK
