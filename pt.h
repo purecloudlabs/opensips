@@ -130,10 +130,6 @@ struct internal_fork_params {
 struct internal_fork_handler {
         const char *desc;
         struct {
-            /* runs in the main process right before fork() */
-            int (*in_parent)(void);
-        } pre_fork;
-        struct {
             int (*in_child)(const struct internal_fork_params *);
             int (*in_parent)(void);
         } post_fork;
