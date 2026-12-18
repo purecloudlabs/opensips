@@ -34,6 +34,9 @@
 #include "../../net/tcp_conn_defs.h"
 #include "../../net/tcp_common.h"
 #include "../../net/proto_tcp/tcp_common_defs.h"
+#include "../../globals.h"
+#include "../../pt.h"
+#include "../../status_report.h"
 #include "../tls_mgm/tls_helper.h"
 
 #include "openssl_trace.h"
@@ -341,6 +344,20 @@ void openssl_tls_conn_clean(struct tcp_connection *c, struct tls_domain **tls_do
 
 	if (c->extra_data) {
 		d = SSL_get_ex_data(c->extra_data, SSL_EX_DOM_IDX);
+
+		/* The main process cleans up the leftover connections at shutdown
+		 * (tcp_destroy()), after all the other processes were terminated or
+		 * killed. Leave OpenSSL alone there: a process that died holding
+		 * tls_global_lock would make lock_get() spin until the shutdown
+		 * watchdog aborts OpenSIPS, and the SSL state it was changing may be
+		 * half updated. Nothing is lost: c->s is a TCP main fd, not valid in
+		 * this process, so no close_notify could reach the peer, and the
+		 * memory goes away with the process. */
+		if (is_main && sr_get_core_status() == STATE_TERMINATING) {
+			c->extra_data = 0;
+			*tls_dom = d;
+			return;
+		}
 
 		if (c->s != -1) {
 			openssl_tls_update_fd(c, c->s);
@@ -689,6 +706,7 @@ int openssl_tls_async_connect(struct tcp_connection *con, int fd,
 		lock_get(tls_global_lock);
 		#endif
 
+		ERR_clear_error();
 		n = SSL_connect(ssl);
 		if (n > 0) {
 			#ifndef NO_SSL_GLOBAL_LOCK
